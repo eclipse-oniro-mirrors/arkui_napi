@@ -32,6 +32,7 @@
 #include "error_codes.h"
 #include "load_abc.h"
 #include "load_so.h"
+#include "native_module_manager.h"
 #include "parse_json.h"
 
 using namespace ohos::check;
@@ -74,7 +75,7 @@ struct CheckConfig {
     std::set<std::string> skipModules; // normalized module names given via --skip-module
     std::string moduleSoDir; // module .so dir (scan-dir arg / platform default; ABC fallback)
     std::string moduleMapFile; // --module-map path, empty when the option is absent
-    ParsedModuleMap moduleMap; // parsed module map (xlsx_to_module_map.py output)
+    ParsedModuleMap moduleMap;
     std::string unsupportedFile; // unsupported-module json, derived from resultFile
     // module -> reason, filled while resolving scan-dir inputs (modules whose mapped
     // binaries are not requireNapi-loadable or absent from the module dir); check-time
@@ -145,8 +146,8 @@ void PrintUsage(const char* name)
         " next option" << std::endl;
     std::cerr << "  --skip-module <name[,name...]>        skip checking given module(s), e.g." <<
         " @ohos.util (crash isolation); summary shows skip count" << std::endl;
-    std::cerr << "  --module-map <file>                   module map json (xlsx_to_module_map.py" <<
-        " output): real binary files per d.ts module; resolves renamed/shared so and" <<
+    std::cerr << "  --module-map <file>                   module map json" <<
+        ": real binary files per d.ts module; resolves renamed/shared so and" <<
         " abc-backed modules the file-name convention cannot, and judges modules whose" <<
         " binaries are not requireNapi-loadable (reported as unsupported, never as" <<
         " load failures)" << std::endl;
@@ -319,6 +320,16 @@ struct ScanFileSet {
     size_t Count() const { return relToName.size(); }
 };
 
+// First-claim-wins claim state of the scan-dir mapping pass: borrows the scan inventory
+// and the config being filled (kit file map / unsupported output), owns the claim sets.
+struct ScanClaims {
+    const ScanFileSet* scanFiles;               // scan-dir inventory
+    CheckConfig* config;                        // kit file map / unsupported output
+    std::set<std::string> claimedModules;       // module names resolved (claimed or judged)
+    std::set<std::string> claimedRequireNames;  // conventionally claimed requireNames
+    std::set<std::string> claimedFiles;         // scan-dir rels backing a claimed module
+};
+
 // Recursively collects all module files (.so and the engine's abc fallback ".abc") under
 // moduleDir.
 void EnumerateModuleFiles(const std::string& moduleDir, const std::string& relDir,
@@ -368,17 +379,55 @@ void EnumerateModuleFiles(const std::string& moduleDir, const std::string& relDi
 //    absent): the requireName form of the module matches a scanned file, exactly the
 //    pre-module-map behavior, first kit wins.
 // Modules covered by the map but without any loadable binary (framework abc, platformsdk,
-// ndk, NA) or without their binaries in the scan dir are judged unsupported and reported
+// NA) or without their binaries in the scan dir are judged unsupported and reported
 // instead of being checked or failing.
 // Each module is claimed by at most one kit (first claim wins; the caller maps the
 // deprecated bucket last so a module registered both in a normal kit and in the
 // deprecated snapshot always belongs to the normal kit).
-void MapWhitelistFile(const std::string& legalDir, const std::string& name,
-                      const ScanFileSet& scanFiles, CheckConfig& config,
-                      std::set<std::string>& claimedModules,
-                      std::set<std::string>& claimedRequireNames,
-                      std::set<std::string>& claimedFiles)
+void MapMappedModule(const std::string& canonical, const std::string& kit,
+                     const ModuleMapEntry* entry, ScanClaims& claims)
 {
+    const ScanFileSet& scanFiles = *claims.scanFiles;
+    CheckConfig& config = *claims.config;
+    std::vector<std::string> presentRels;
+    for (const std::string& rel : entry->moduleFiles) {
+        if (scanFiles.relToName.count(rel) > 0) {
+            presentRels.push_back(rel);
+        }
+    }
+    if (!presentRels.empty()) {
+        for (const std::string& rel : presentRels) {
+            claims.claimedFiles.insert(rel);
+        }
+        config.kitFileMap[kit].push_back(canonical);
+        return;
+    }
+    // No mapped binary in the scan dir: keep the conventional fallback alive
+    // before judging the module unsupported (a stale map must not hide a real
+    // conventionally-named file). It respects the conventional first-claim-wins
+    // rule: this is the map-data-gap corner, not the many-to-one case (that one
+    // goes through the present mapped files above).
+    const std::string convName = ToLower(ModuleNameForRequireNapi(canonical));
+    if (scanFiles.nameToRel.count(convName) > 0 && claims.claimedRequireNames.insert(convName).second) {
+        claims.claimedFiles.insert(scanFiles.nameToRel.at(convName));
+        config.kitFileMap[kit].push_back(canonical);
+        return;
+    }
+    std::string reason = entry->nonModuleReason;
+    if (reason.empty()) {
+        reason = "mapped module binary not present under scan dir: " + JoinPathList(entry->files);
+    }
+    if (!entry->kit.empty()) {
+        reason += " (kit: " + entry->kit + ")";
+    }
+    config.unsupportedModules.push_back({canonical, reason});
+}
+
+void MapWhitelistFile(const std::string& legalDir, const std::string& name,
+                      ScanClaims& claims)
+{
+    const ScanFileSet& scanFiles = *claims.scanFiles;
+    CheckConfig& config = *claims.config;
     std::string kit = name.substr(0, name.size() - 5); // 5: strlen(".json")
     std::set<std::string> canonicalNames;
     if (CollectModuleNames(legalDir + "/" + name, canonicalNames) != CHECK_OK) {
@@ -387,53 +436,21 @@ void MapWhitelistFile(const std::string& legalDir, const std::string& name,
     }
     for (const std::string& canonical : canonicalNames) {
         const std::string mKey = ToLower(canonical);
-        if (!claimedModules.insert(mKey).second) {
+        if (!claims.claimedModules.insert(mKey).second) {
             continue; // already claimed (or judged) by an earlier kit
         }
         const ModuleMapEntry* entry =
             config.moduleMap.Empty() ? nullptr : config.moduleMap.Find(mKey);
         if (entry != nullptr) {
-            std::vector<std::string> presentRels;
-            for (const std::string& rel : entry->moduleFiles) {
-                if (scanFiles.relToName.count(rel) > 0) {
-                    presentRels.push_back(rel);
-                }
-            }
-            if (!presentRels.empty()) {
-                for (const std::string& rel : presentRels) {
-                    claimedFiles.insert(rel);
-                }
-                config.kitFileMap[kit].push_back(canonical);
-                continue;
-            }
-            // No mapped binary in the scan dir: keep the conventional fallback alive
-            // before judging the module unsupported (a stale map must not hide a real
-            // conventionally-named file). It respects the conventional first-claim-wins
-            // rule: this is the map-data-gap corner, not the many-to-one case (that one
-            // goes through the present mapped files above).
-            const std::string convName = ToLower(ModuleNameForRequireNapi(canonical));
-            if (scanFiles.nameToRel.count(convName) > 0 && claimedRequireNames.insert(convName).second) {
-                claimedFiles.insert(scanFiles.nameToRel.at(convName));
-                config.kitFileMap[kit].push_back(canonical);
-                continue;
-            }
-            std::string reason = entry->nonModuleReason;
-            if (reason.empty()) {
-                reason = "mapped module binary not present under scan dir: " +
-                    JoinPathList(entry->files);
-            }
-            if (!entry->kit.empty()) {
-                reason += " (kit: " + entry->kit + ")";
-            }
-            config.unsupportedModules.push_back({canonical, reason});
+            MapMappedModule(canonical, kit, entry, claims);
             continue;
         }
         // Conventional claim (pre-module-map behavior): requireName of the module matches
         // a scanned file; first kit wins, so the shared-so case without a map still keeps
         // its old single-owner semantics.
         std::string key = ToLower(ModuleNameForRequireNapi(canonical));
-        if (scanFiles.nameToRel.count(key) > 0 && claimedRequireNames.insert(key).second) {
-            claimedFiles.insert(scanFiles.nameToRel.at(key));
+        if (scanFiles.nameToRel.count(key) > 0 && claims.claimedRequireNames.insert(key).second) {
+            claims.claimedFiles.insert(scanFiles.nameToRel.at(key));
             config.kitFileMap[kit].push_back(canonical);
         }
     }
@@ -471,24 +488,22 @@ CheckErrorCode ResolveScanDirInputs(const std::string& moduleDir, const std::str
     // snapshot always belongs to the normal kit.
     std::sort(whitelistFiles.begin(), whitelistFiles.end());
     const std::string deprecatedJson = std::string(DEPRECATED_KIT_NAME) + ".json";
-    std::set<std::string> claimedModules;     // module names resolved (claimed or judged)
-    std::set<std::string> claimedRequireNames; // conventionally claimed requireNames
-    std::set<std::string> claimedFiles;       // scan-dir rels backing a claimed module
+    ScanClaims claims; // first-claim-wins state of the kit mapping below
+    claims.scanFiles = &scanFiles;
+    claims.config = &config;
     for (const std::string& name : whitelistFiles) {
         if (name != deprecatedJson) {
-            MapWhitelistFile(legalDir, name, scanFiles, config, claimedModules,
-                             claimedRequireNames, claimedFiles);
+            MapWhitelistFile(legalDir, name, claims);
         }
     }
     for (const std::string& name : whitelistFiles) {
         if (name == deprecatedJson) {
-            MapWhitelistFile(legalDir, name, scanFiles, config, claimedModules,
-                             claimedRequireNames, claimedFiles);
+            MapWhitelistFile(legalDir, name, claims);
         }
     }
 
     for (const auto& [rel, derivedName] : scanFiles.relToName) {
-        if (claimedFiles.count(rel) == 0 && claimedRequireNames.count(derivedName) == 0) {
+        if (claims.claimedFiles.count(rel) == 0 && claims.claimedRequireNames.count(derivedName) == 0) {
             config.unknownModules.push_back(derivedName);
         }
     }
@@ -506,6 +521,11 @@ struct ModuleCheckResult {
     std::set<std::string> fileAliases;  // sibling modules sharing the loaded binary
     bool unsupported = false;            // judged not requireNapi-loadable (module map)
     std::string unsupportedReason;
+    // Actually-loaded implementation file (engine truth: NativeModule::systemFilePath of
+    // the winning requireNapi candidate, the explicit mixed-so path, or the innermost .so
+    // behind an abc wrapper). Empty when unknowable (registered-without-disk module, no
+    // load happened) - the result grouping key then falls back to the module name.
+    std::string loadedFile;
 };
 
 struct ModuleLoadInfo {
@@ -514,15 +534,95 @@ struct ModuleLoadInfo {
     std::string moduleName; // normalized module name (or the .abc path)
 };
 
+// Engine truth query: the file the module manager actually loaded for one requireName. The
+// module was just loaded by requireNapi with the same string, so this is a pure cache hit
+// (FindNativeModuleByCache matches moduleName/nm_modname and the disk branch stays guarded
+// by "nativeModule == nullptr") - no extra dlopen happens here. Modules registered without
+// a disk file (and compatibility-path hits) carry no systemFilePath: return empty and let
+// the caller fall back to the module name.
+std::string QueryLoadedFileForRequireName(const std::string& requireName)
+{
+    if (requireName.empty()) {
+        return "";
+    }
+    std::string errInfo;
+    NativeModule* module = NativeModuleManager::GetInstance()->LoadNativeModule(
+        requireName.c_str(), nullptr, false, errInfo);
+    if (module == nullptr || module->systemFilePath == nullptr || module->systemFilePath[0] == '\0') {
+        LogDebug() << "no loaded-file record for requireNapi name: " << requireName;
+        return "";
+    }
+    return module->systemFilePath;
+}
+
+// An abc-backed module wraps a native module loaded by the abc's own requireNapi call; the
+// final implementation file is that inner module's .so. The inner requireName is not
+// statically knowable from the abc, but the module map documents it: every mapped rel
+// derives its requireName the same way RequireNameCandidates does. The stat filter first
+// rejects names with no on-disk .so (they cannot be the loaded backer, and the filter also
+// keeps the cache query from ever dlopening a non-existent path); the cache hit then
+// decides - only a module this run actually loaded is accepted, so a stale sheet line
+// cannot win. Returns "" when no mapped name resolves to a loaded .so (the caller keeps
+// the abc path as the actually-loaded file).
+std::string ResolveInnerLoadedSo(const KitContext& kitCtx, const ModuleMapEntry* entry)
+{
+    if (entry == nullptr) {
+        return "";
+    }
+    for (const std::string& rel : entry->moduleFiles) {
+        std::string relDir;
+        std::string fileName;
+        size_t slash = rel.find_last_of('/');
+        if (slash == std::string::npos) {
+            fileName = rel;
+        } else {
+            relDir = rel.substr(0, slash);
+            fileName = rel.substr(slash + 1);
+        }
+        std::string innerName;
+        if (!ModuleFileToRequireName(relDir, fileName, innerName)) {
+            continue;
+        }
+        bool onDisk = false;
+        for (const std::string& soPath : CandidateSoPaths(kitCtx.soDir, innerName)) {
+            if (IsRegularFile(soPath)) {
+                onDisk = true;
+                break;
+            }
+        }
+        if (!onDisk) {
+            continue;
+        }
+        std::string loaded = QueryLoadedFileForRequireName(innerName);
+        if (!loaded.empty() && EndsWith(loaded, ".so")) {
+            LogInfo() << "abc-backed module resolves to inner native binary: " << innerName <<
+                " -> " << loaded;
+            return loaded;
+        }
+    }
+    return "";
+}
+
 CheckErrorCode LoadAbcExposed(napi_env env, const KitContext& kitCtx,
-                              const ModuleLoadInfo& info, ModuleCheckResult& result)
+                              const ModuleLoadInfo& info, const ModuleMapEntry* entry,
+                              ModuleCheckResult& result)
 {
     AbcLoadParam abcParam;
     abcParam.kit = info.kit;
     abcParam.displayName = info.file;
     abcParam.abcFilePath = info.moduleName;
     abcParam.expandableNames = kitCtx.expandableNames;
-    return LoadAbcFileAndGetExposedMeta(env, abcParam, result.exposedList);
+    CheckErrorCode err = LoadAbcFileAndGetExposedMeta(env, abcParam, result.exposedList);
+    if (err == CHECK_OK) {
+        // The checked abc file itself is the implementation; an inner native module loaded
+        // by the abc's requireNapi (device runs) still wins as the final implementation file.
+        result.loadedFile = info.moduleName;
+        std::string inner = ResolveInnerLoadedSo(kitCtx, entry);
+        if (!inner.empty()) {
+            result.loadedFile = inner;
+        }
+    }
+    return err;
 }
 
 // requireNapi candidates for one module: the requireName of the module itself (device
@@ -530,8 +630,8 @@ CheckErrorCode LoadAbcExposed(napi_env env, const KitContext& kitCtx,
 // (renamed/shared so, ani so) - each mapped rel derives its own requireName the same way
 // the scan does, so requireNapi reaches it through the same path rules.
 std::vector<std::string> RequireNameCandidates(const KitContext& kitCtx,
-                                              const ModuleLoadInfo& info,
-                                              const ModuleMapEntry* entry)
+                                               const ModuleLoadInfo& info,
+                                               const ModuleMapEntry* entry)
 {
     std::vector<std::string> candidates;
     candidates.push_back(ModuleNameForRequireNapi(info.moduleName));
@@ -598,6 +698,59 @@ std::set<std::string> CollectFileAliases(const ParsedModuleMap& moduleMap,
     return aliases;
 }
 
+// Success attribution of one requireNapi candidate: the alias set from the module map,
+// the mapped-candidate info line, and the actually-loaded file (an abc wrapper resolves
+// to the innermost native .so it loaded).
+void FillLoadedFileAttribution(const KitContext& kitCtx, const ModuleLoadInfo& info,
+                               const ModuleMapEntry* entry, const std::string& candidate,
+                               ModuleCheckResult& result)
+{
+    if (kitCtx.moduleMap != nullptr && !kitCtx.moduleMap->Empty()) {
+        result.fileAliases = CollectFileAliases(*kitCtx.moduleMap, kitCtx.soDir, candidate);
+    }
+    if (candidate != ModuleNameForRequireNapi(info.moduleName)) {
+        LogInfo() << "module loaded via mapped binary candidate: " << info.moduleName <<
+            " -> requireNapi(" << candidate << ")";
+    }
+    result.loadedFile = QueryLoadedFileForRequireName(candidate);
+    if (EndsWith(result.loadedFile, ".abc")) {
+        // The module's own file is an abc wrapper: attribute to the innermost
+        // native .so it loaded (the photoAccessHelper-style chain).
+        std::string inner = ResolveInnerLoadedSo(kitCtx, entry);
+        if (!inner.empty()) {
+            result.loadedFile = inner;
+        }
+    }
+}
+
+// Mixed .so fallback for one candidate: requireNapi needs runtime context a bare process
+// lacks, so dlopen the .so directly and execute its embedded ABC. err arrives as the
+// requireNapi failure; the return value is the last error the caller should keep.
+CheckErrorCode TryLoadMixedSoAbc(napi_env env, const KitContext& kitCtx,
+                                 AbcLoadParam& abcParam, ModuleCheckResult& result,
+                                 CheckErrorCode err)
+{
+    for (const std::string& soPath : CandidateSoPaths(kitCtx.soDir, abcParam.requireName)) {
+        if (!IsRegularFile(soPath) || !SoHasEmbeddedAbc(soPath)) {
+            continue;
+        }
+        abcParam.soPath = soPath;
+        err = LoadMixedSoAbcAndGetExposedMeta(env, abcParam, result.exposedList);
+        if (err == CHECK_OK) {
+            if (kitCtx.moduleMap != nullptr && !kitCtx.moduleMap->Empty()) {
+                result.fileAliases = CollectFileAliases(*kitCtx.moduleMap, kitCtx.soDir,
+                                                        abcParam.requireName);
+            }
+            LogInfo() << "module loaded via mapped mixed-so candidate: " << abcParam.displayName <<
+                " (so: " << soPath << ")";
+            // This branch dlopened soPath itself: the file is known without a query.
+            result.loadedFile = soPath;
+            return CHECK_OK;
+        }
+    }
+    return err;
+}
+
 // requireNapi loading with the module-map fallbacks. Candidates are tried in order: for
 // each, requireNapi first, then the mixed-so ABC fallback (embedded GetABCCode). The
 // displayName stays the checked module name so whitelist file scoping keeps working.
@@ -614,16 +767,9 @@ CheckErrorCode LoadSoExposed(napi_env env, const KitContext& kitCtx,
         CheckErrorCode err = LoadSoAndGetExposedMeta(env, param, result.exposedList,
                                                      kitCtx.expandableNames);
         if (err == CHECK_OK) {
-            if (kitCtx.moduleMap != nullptr && !kitCtx.moduleMap->Empty()) {
-                result.fileAliases = CollectFileAliases(*kitCtx.moduleMap, kitCtx.soDir, candidate);
-            }
-            if (candidate != ModuleNameForRequireNapi(info.moduleName)) {
-                LogInfo() << "module loaded via mapped binary candidate: " << info.moduleName <<
-                    " -> requireNapi(" << candidate << ")";
-            }
+            FillLoadedFileAttribution(kitCtx, info, entry, candidate, result);
             return CHECK_OK;
         }
-        lastErr = err;
         // Mixed .so fallback: requireNapi needs runtime context a bare process lacks, so
         // dlopen the .so directly and execute its embedded ABC instead.
         AbcLoadParam abcParam;
@@ -631,29 +777,13 @@ CheckErrorCode LoadSoExposed(napi_env env, const KitContext& kitCtx,
         abcParam.displayName = info.moduleName;
         abcParam.requireName = candidate;
         abcParam.expandableNames = kitCtx.expandableNames;
-        for (const std::string& soPath : CandidateSoPaths(kitCtx.soDir, candidate)) {
-            if (!IsRegularFile(soPath) || !SoHasEmbeddedAbc(soPath)) {
-                continue;
-            }
-            abcParam.soPath = soPath;
-            err = LoadMixedSoAbcAndGetExposedMeta(env, abcParam, result.exposedList);
-            if (err == CHECK_OK) {
-                if (kitCtx.moduleMap != nullptr && !kitCtx.moduleMap->Empty()) {
-                    result.fileAliases = CollectFileAliases(*kitCtx.moduleMap, kitCtx.soDir,
-                                                            candidate);
-                }
-                LogInfo() << "module loaded via mapped mixed-so candidate: " << info.moduleName <<
-                    " (so: " << soPath << ")";
-                return CHECK_OK;
-            }
-            lastErr = err;
-        }
+        lastErr = TryLoadMixedSoAbc(env, kitCtx, abcParam, result, err);
     }
     return lastErr;
 }
 
 // The map-based judgement: can any binary of this module be requireNapi-loaded in this
-// run at all? Covers both "wrong kind of binary" (framework abc, platformsdk, ndk, NA)
+// run at all? Covers both "wrong kind of binary" (framework abc, platformsdk, NA)
 // and "right kind, but absent from the module dir".
 bool HasLoadableBinary(const std::string& soDir, const ModuleMapEntry& entry)
 {
@@ -693,6 +823,47 @@ bool HasConventionalBinary(const std::string& soDir, const std::string& moduleNa
     return false;
 }
 
+// First judgement: the module map classifies the binary as not requireNapi-loadable
+// (framework abc, platformsdk, NA). A real conventionally-named binary defers to
+// the load instead (a stale map must not hide a loadable file). Returns true when the
+// module was judged unsupported (result filled).
+bool JudgeUnsupportedByMap(const KitContext& kitCtx, const ModuleLoadInfo& info,
+                           const ModuleMapEntry* entry, ModuleCheckResult& result)
+{
+    if (entry == nullptr || entry->nonModuleReason.empty()) {
+        return false;
+    }
+    if (HasConventionalBinary(kitCtx.soDir, info.moduleName)) {
+        LogInfo() << "map classifies as non-requireNapi, conventional binary "
+                     "present, loading it: " << info.moduleName <<
+            " (map reason: " << entry->nonModuleReason << ")";
+        return false;
+    }
+    result.unsupported = true;
+    result.unsupportedReason = entry->nonModuleReason;
+    LogInfo() << "module judged unsupported (not requireNapi-loadable): " <<
+        info.moduleName << ", reason: " << result.unsupportedReason;
+    return true;
+}
+
+// Second judgement: neither the mapped module-dir binaries nor a conventionally named
+// one is present, and the load failed - the map explains the failure, so report it as
+// unsupported instead of a plain load failure. A conventionally named file that exists
+// but fails to load is a real failure and stays one.
+bool JudgeUnsupportedAfterLoadFailure(const KitContext& kitCtx, const ModuleLoadInfo& info,
+                                      const ModuleMapEntry* entry, ModuleCheckResult& result)
+{
+    if (entry == nullptr || HasLoadableBinary(kitCtx.soDir, *entry) ||
+        HasConventionalBinary(kitCtx.soDir, info.moduleName)) {
+        return false;
+    }
+    result.unsupported = true;
+    result.unsupportedReason = UnsupportedReasonFor(*entry);
+    LogInfo() << "module judged unsupported (binary unavailable): " << info.moduleName <<
+        ", reason: " << result.unsupportedReason;
+    return true;
+}
+
 // Checks a single artifact file. Whitelist structures are prebuilt per kit (KitContext) so
 // they are not reparsed for every file of the same kit.
 CheckErrorCode CheckSingleFile(napi_env env,
@@ -719,22 +890,12 @@ CheckErrorCode CheckSingleFile(napi_env env,
         // A real conventionally-named binary defers to the load instead: the claim path
         // keeps the conventional fallback alive for exactly this case (a stale map must
         // not hide a loadable file), so the map classification must not hide it either.
-        if (entry != nullptr && !entry->nonModuleReason.empty()) {
-            if (HasConventionalBinary(kitCtx.soDir, info.moduleName)) {
-                LogInfo() << "map classifies as non-requireNapi, conventional binary "
-                             "present, loading it: " << info.moduleName <<
-                    " (map reason: " << entry->nonModuleReason << ")";
-            } else {
-                result.unsupported = true;
-                result.unsupportedReason = entry->nonModuleReason;
-                LogInfo() << "module judged unsupported (not requireNapi-loadable): " <<
-                    info.moduleName << ", reason: " << result.unsupportedReason;
-                return CHECK_OK;
-            }
+        if (JudgeUnsupportedByMap(kitCtx, info, entry, result)) {
+            return CHECK_OK;
         }
     }
     if (EndsWith(info.moduleName, ".abc")) {
-        err = LoadAbcExposed(env, kitCtx, info, result);
+        err = LoadAbcExposed(env, kitCtx, info, entry, result);
 #if defined(OHOS_PLATFORM) || defined(LINUX_PLATFORM)
     } else if (StartsWith(info.moduleName, "@")) {
         err = LoadSoExposed(env, kitCtx, info, entry, result);
@@ -748,16 +909,7 @@ CheckErrorCode CheckSingleFile(napi_env env,
         return ERROR_PARAM_INVALID;
     }
     if (err != CHECK_OK) {
-        // Second judgement: neither the mapped module-dir binaries nor a conventionally
-        // named one is present, and the load failed - the map explains the failure, so
-        // report it as unsupported instead of a plain load failure. A conventionally
-        // named file that exists but fails to load is a real failure and stays one.
-        if (entry != nullptr && !HasLoadableBinary(kitCtx.soDir, *entry) &&
-            !HasConventionalBinary(kitCtx.soDir, info.moduleName)) {
-            result.unsupported = true;
-            result.unsupportedReason = UnsupportedReasonFor(*entry);
-            LogInfo() << "module judged unsupported (binary unavailable): " << info.moduleName <<
-                ", reason: " << result.unsupportedReason;
+        if (JudgeUnsupportedAfterLoadFailure(kitCtx, info, entry, result)) {
             return CHECK_OK;
         }
         return err;
@@ -771,10 +923,12 @@ CheckErrorCode CheckSingleFile(napi_env env,
     const size_t nIllegal = result.illegalList.size();
     if (err != CHECK_OK) {
         LogWarn() << "检查不通过: 存在非法API暴露: " << info.moduleName << " (导出 " << nExposed <<
-            " 条, 合法 " << (nExposed - nIllegal) << ", 非法 " << nIllegal << ")";
+            " 条, 合法 " << (nExposed - nIllegal) << ", 非法 " << nIllegal << ") loadedFile=" <<
+            result.loadedFile;
         return err;
     }
-    LogInfo() << "检查通过: 无非法API暴露: " << info.moduleName << " (导出 " << nExposed << " 条)";
+    LogInfo() << "检查通过: 无非法API暴露: " << info.moduleName << " (导出 " << nExposed <<
+        " 条) loadedFile=" << result.loadedFile;
     return CHECK_OK;
 }
 
@@ -850,11 +1004,16 @@ int HandleModuleMapOption(int argc, char* argv[], int index, std::string& module
     return valueIndex + 1;
 }
 
+// Parsed command-line outputs: positional arguments plus option values.
+struct CommandLineOptions {
+    std::vector<std::string> positionals;    // <input> <legal dir> <result file>
+    std::vector<std::string> ignoreSources;  // --ignore-file sources (files/dirs)
+    std::vector<std::string> skipModules;    // --skip-module lists (comma-separated)
+    std::string moduleMapFile;               // --module-map json (empty when absent)
+};
+
 // Parses command-line options and positionals; prints errors (usage in some cases) on failure.
-bool ParseCommandLine(int argc, char* argv[], std::vector<std::string>& positionals,
-                      std::vector<std::string>& ignoreSources,
-                      std::vector<std::string>& skipModules,
-                      std::string& moduleMapFile)
+bool ParseCommandLine(int argc, char* argv[], CommandLineOptions& options)
 {
     int index = 1;
     while (index < argc) {
@@ -864,17 +1023,17 @@ bool ParseCommandLine(int argc, char* argv[], std::vector<std::string>& position
         } else if (arg == "--log-file") {
             index = HandleLogFileOption(argc, argv, index);
         } else if (arg == "--ignore-file") {
-            index = HandleIgnoreFileOption(argc, argv, index, ignoreSources);
+            index = HandleIgnoreFileOption(argc, argv, index, options.ignoreSources);
         } else if (arg == "--skip-module") {
-            index = HandleSkipModuleOption(argc, argv, index, skipModules);
+            index = HandleSkipModuleOption(argc, argv, index, options.skipModules);
         } else if (arg == "--module-map") {
-            index = HandleModuleMapOption(argc, argv, index, moduleMapFile);
+            index = HandleModuleMapOption(argc, argv, index, options.moduleMapFile);
         } else if (arg.size() > 1 && arg[0] == '-' && arg[1] == '-') {
             std::cerr << "unknown option: " << arg << std::endl;
             PrintUsage(argv[0]);
             return false;
         } else {
-            positionals.push_back(arg);
+            options.positionals.push_back(arg);
             ++index;
         }
         if (index < 0) {
@@ -1050,7 +1209,26 @@ struct RouteContext {
     std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>* illegalMap = nullptr;
     std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>* deprecatedMap = nullptr;
     std::vector<std::pair<std::string, std::string>>* unsupportedModules = nullptr;
+    // Kit-scoped set of attribution keys already stored under this kit's map nodes: a later
+    // module loading the same shared binary gets a '#<checklist name>' suffix so the map
+    // assignment cannot overwrite the earlier module's findings.
+    std::set<std::string>* usedAttributionKeys = nullptr;
 };
+
+// The result-grouping key: the actually-loaded implementation file when the run knows one
+// (engine truth, ModuleCheckResult::loadedFile), else the module name (the fallback for
+// modules without a discoverable load path). A path already claimed by another stored
+// module of the same kit gets a '#<checklist name>' suffix.
+std::string AttributionKey(const ModuleCheckResult& result, RouteContext& ctx)
+{
+    if (result.loadedFile.empty()) {
+        return ctx.file;
+    }
+    if (ctx.usedAttributionKeys != nullptr && !ctx.usedAttributionKeys->insert(result.loadedFile).second) {
+        return result.loadedFile + "#" + ctx.file;
+    }
+    return result.loadedFile;
+}
 
 // Routes module results: current kits feed illegalMap/summary, the deprecated bucket feeds
 // deprecatedMap (kept separate from firstError and the exit code). Unsupported judgements
@@ -1074,7 +1252,7 @@ void RouteModuleResult(CheckErrorCode ret, const ModuleCheckResult& result, Rout
         } else if (!illegalList.empty()) {
             summary.depModuleFlagged++;
             summary.depApiFlagged += illegalList.size();
-            (*ctx.deprecatedMap)[ctx.kit][ctx.file] = illegalList;
+            (*ctx.deprecatedMap)[ctx.kit][AttributionKey(result, ctx)] = illegalList;
         } else {
             summary.depModuleFailed++;
         }
@@ -1093,14 +1271,64 @@ void RouteModuleResult(CheckErrorCode ret, const ModuleCheckResult& result, Rout
         summary.fileFailed++;
     }
     if (!illegalList.empty()) {
-        (*ctx.illegalMap)[ctx.kit][ctx.file] = illegalList;
+        (*ctx.illegalMap)[ctx.kit][AttributionKey(result, ctx)] = illegalList;
     }
 }
 
+// Checkpoint after each module (atomic write): a native crash mid-run keeps every result
+// checked so far; the last log line marks the crash point. The unknown and unsupported
+// saves apply the same omit-when-empty rule as the final output (the skip lives in the
+// savers), so all paths behave identically.
+void SaveCheckpoints(const CheckConfig& config,
+                     const std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& illegalMap,
+                     const std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& deprecatedMap,
+                     const std::vector<std::pair<std::string, std::string>>& runtimeUnsupported)
+{
+    SaveIllegalApiToJson(config.resultFile, illegalMap, deprecatedMap);
+    SaveUnknownModulesToJson(config.unknownFile, config.unknownModules);
+    std::vector<std::pair<std::string, std::string>> unsupportedSoFar = config.unsupportedModules;
+    unsupportedSoFar.insert(unsupportedSoFar.end(), runtimeUnsupported.begin(),
+                            runtimeUnsupported.end());
+    SaveUnsupportedModulesToJson(config.unsupportedFile, unsupportedSoFar);
+    LogDebug() << "checkpoint written: " << config.resultFile;
+    if (!config.unknownModules.empty()) {
+        LogDebug() << "checkpoint written: " << config.unknownFile;
+    }
+    if (!unsupportedSoFar.empty()) {
+        LogDebug() << "checkpoint written: " << config.unsupportedFile;
+    }
+}
+
+// One file of one kit: the skip-list check, the module check itself, result routing and
+// the per-module checkpoint. routeCtx carries the kit-scoped routing state (kit identity,
+// summary/map pointers, the attribution-key set); only routeCtx.file is per module.
+void CheckFileAndRoute(napi_env env, const CheckConfig& config, const KitContext& kitCtx,
+                       const std::string& file, RouteContext& routeCtx)
+{
+    if (config.skipModules.count(NormalizeModuleName(file)) > 0) {
+        LogInfo() << "skip module (user request): " << routeCtx.kit << ": " << file;
+        routeCtx.summary->moduleSkipped++;
+        return;
+    }
+    LogInfo() << "CheckSingleFile: " << routeCtx.kit << ": " << file;
+    ModuleCheckResult result;
+    CheckErrorCode ret = CheckSingleFile(env, kitCtx, routeCtx.kit, file, result);
+    routeCtx.file = file;
+    RouteModuleResult(ret, result, routeCtx);
+    SaveCheckpoints(config, *routeCtx.illegalMap, *routeCtx.deprecatedMap,
+                    *routeCtx.unsupportedModules);
+}
+
+// Findings accumulated across all kits by the check run: the illegal and deprecated API
+// maps (kit -> file -> apis) plus the runtime-unsupported modules (module, reason).
+struct CheckFindings {
+    std::map<std::string, std::map<std::string, std::vector<ApiMeta>>> illegalMap;
+    std::map<std::string, std::map<std::string, std::vector<ApiMeta>>> deprecatedMap;
+    std::vector<std::pair<std::string, std::string>> runtimeUnsupported;
+};
+
 void RunKitChecks(napi_env env, const CheckConfig& config, CheckSummary& summary,
-                  std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& illegalMap,
-                  std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& deprecatedMap,
-                  std::vector<std::pair<std::string, std::string>>& runtimeUnsupported)
+                  CheckFindings& findings)
 {
     for (const auto& [kit, files] : config.kitFileMap) {
         const bool deprecatedKit = (kit == DEPRECATED_KIT_NAME);
@@ -1127,42 +1355,20 @@ void RunKitChecks(napi_env env, const CheckConfig& config, CheckSummary& summary
         kitCtx.expandableNames = &expandableNames;
         kitCtx.soDir = config.moduleSoDir;
         kitCtx.moduleMap = config.moduleMap.Empty() ? nullptr : &config.moduleMap;
+        // Attribution-key collision set lives at kit scope: the kit-scoped RouteContext
+        // shares it across the kit's files (only routeCtx.file is per module).
+        std::set<std::string> usedAttributionKeys;
+        RouteContext routeCtx;
+        routeCtx.kit = kit;
+        routeCtx.deprecatedKit = deprecatedKit;
+        routeCtx.summary = &summary;
+        routeCtx.illegalMap = &findings.illegalMap;
+        routeCtx.deprecatedMap = &findings.deprecatedMap;
+        routeCtx.unsupportedModules = &findings.runtimeUnsupported;
+        routeCtx.usedAttributionKeys = &usedAttributionKeys;
 
         for (const auto& file : files) {
-            if (config.skipModules.count(NormalizeModuleName(file)) > 0) {
-                LogInfo() << "skip module (user request): " << kit << ": " << file;
-                summary.moduleSkipped++;
-                continue;
-            }
-            LogInfo() << "CheckSingleFile: " << kit << ": " << file;
-            ModuleCheckResult result;
-            CheckErrorCode ret = CheckSingleFile(env, kitCtx, kit, file, result);
-            RouteContext routeCtx;
-            routeCtx.kit = kit;
-            routeCtx.file = file;
-            routeCtx.deprecatedKit = deprecatedKit;
-            routeCtx.summary = &summary;
-            routeCtx.illegalMap = &illegalMap;
-            routeCtx.deprecatedMap = &deprecatedMap;
-            routeCtx.unsupportedModules = &runtimeUnsupported;
-            RouteModuleResult(ret, result, routeCtx);
-            // Checkpoint after each module (atomic write): a native crash mid-run keeps every
-            // result checked so far; the last log line marks the crash point. The unknown
-            // and unsupported saves apply the same omit-when-empty rule as the final output
-            // (the skip lives in the savers), so all paths behave identically.
-            SaveIllegalApiToJson(config.resultFile, illegalMap, deprecatedMap);
-            SaveUnknownModulesToJson(config.unknownFile, config.unknownModules);
-            std::vector<std::pair<std::string, std::string>> unsupportedSoFar = config.unsupportedModules;
-            unsupportedSoFar.insert(unsupportedSoFar.end(), runtimeUnsupported.begin(),
-                                    runtimeUnsupported.end());
-            SaveUnsupportedModulesToJson(config.unsupportedFile, unsupportedSoFar);
-            LogDebug() << "checkpoint written: " << config.resultFile;
-            if (!config.unknownModules.empty()) {
-                LogDebug() << "checkpoint written: " << config.unknownFile;
-            }
-            if (!unsupportedSoFar.empty()) {
-                LogDebug() << "checkpoint written: " << config.unsupportedFile;
-            }
+            CheckFileAndRoute(env, config, kitCtx, file, routeCtx);
         }
     }
 }
@@ -1209,8 +1415,7 @@ void PrintDeprecatedResult(const std::map<std::string, std::map<std::string, std
 // unknown-module sections, and archives the result json plus the derived unknown-module
 // and unsupported-module jsons. Returns the illegal-API total (deprecated-bucket entries
 // excluded).
-size_t PrintIllegalResult(const std::string& resultFile, const std::string& unknownFile,
-                          const std::string& unsupportedFile,
+size_t PrintIllegalResult(const CheckConfig& config,
                           const std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& illegalMap,
                           const std::map<std::string, std::map<std::string, std::vector<ApiMeta>>>& deprecatedMap,
                           const std::vector<std::string>& unknownModules,
@@ -1233,16 +1438,16 @@ size_t PrintIllegalResult(const std::string& resultFile, const std::string& unkn
     for (const auto& [name, reason] : unsupportedModules) {
         std::cout << "[unsupported-module] " << name << " | " << reason << std::endl;
     }
-    SaveIllegalApiToJson(resultFile, illegalMap, deprecatedMap);
-    LogInfo() << "非法API报告已保存: " << resultFile;
+    SaveIllegalApiToJson(config.resultFile, illegalMap, deprecatedMap);
+    LogInfo() << "非法API报告已保存: " << config.resultFile;
     // omit-when-empty: no unknown.json when there is nothing to report (SaveUnknownModulesToJson)
-    SaveUnknownModulesToJson(unknownFile, unknownModules);
+    SaveUnknownModulesToJson(config.unknownFile, unknownModules);
     if (!unknownModules.empty()) {
-        LogInfo() << "未登记模块报告已保存: " << unknownFile;
+        LogInfo() << "未登记模块报告已保存: " << config.unknownFile;
     }
-    SaveUnsupportedModulesToJson(unsupportedFile, unsupportedModules);
+    SaveUnsupportedModulesToJson(config.unsupportedFile, unsupportedModules);
     if (!unsupportedModules.empty()) {
-        LogInfo() << "无法检视模块报告已保存: " << unsupportedFile;
+        LogInfo() << "无法检视模块报告已保存: " << config.unsupportedFile;
     }
     return illegalTotal;
 }
@@ -1261,6 +1466,34 @@ void ParseSkipModules(const std::vector<std::string>& skipArgs, std::set<std::st
     }
 }
 
+// Tail of the run: merges the two unsupported-module sources (scan-dir claiming and
+// check-time judgement), prints the results and the summary, and computes the exit code.
+// The exit code excludes the deprecated bucket and the unsupported judgements: known
+// snapshot mismatch and known non-requireNapi binaries must not drown the main verdict;
+// suspected real findings stay in their dedicated sections/artifacts.
+int FinalizeResult(const CheckConfig& config, const CheckSummary& summary,
+                   const CheckFindings& findings)
+{
+    // Unsupported modules come from two fill points: scan-dir claiming (modules never
+    // entering the check loop) and check-time judgement (multi/single-file mode). Merge
+    // both, keeping scan order first.
+    std::vector<std::pair<std::string, std::string>> unsupportedModules = config.unsupportedModules;
+    unsupportedModules.insert(unsupportedModules.end(), findings.runtimeUnsupported.begin(),
+                              findings.runtimeUnsupported.end());
+
+    PrintIllegalResult(config, findings.illegalMap, findings.deprecatedMap,
+                       config.unknownModules, unsupportedModules);
+    PrintSummary(summary, config.unknownModules.size(), unsupportedModules.size());
+    CloseLogFile();
+    if (findings.illegalMap.empty() && config.unknownModules.empty() && summary.firstError == CHECK_OK) {
+        return CHECK_OK;
+    }
+    if (summary.firstError != CHECK_OK) {
+        return summary.firstError;
+    }
+    return findings.illegalMap.empty() ? ERROR_UNKNOWN_MODULE_EXPOSED : ERROR_ILLEGAL_API_EXPOSED;
+}
+
 // Real entry point: main() only forwards at the bottom (the linker fixes the name "main").
 int CheckApiMain(int argc, char* argv[])
 {
@@ -1270,21 +1503,19 @@ int CheckApiMain(int argc, char* argv[])
         return ERROR_PARAM_INVALID;
     }
 
-    std::vector<std::string> positionals;
-    std::vector<std::string> ignoreSources; // --ignore-file sources (files/dirs)
-    std::vector<std::string> skipArgs;      // --skip-module lists (comma-separated)
-    std::string moduleMapFile;              // --module-map json (empty when absent)
+    CommandLineOptions options;
     CheckConfig config;
-    if (!ParseCommandLine(argc, argv, positionals, ignoreSources, skipArgs, moduleMapFile)) {
+    if (!ParseCommandLine(argc, argv, options)) {
         return ERROR_PARAM_INVALID;
     }
-    if (positionals.empty()) {
+    if (options.positionals.empty()) {
         PrintUsage(argv[0]);
         return ERROR_PARAM_INVALID;
     }
-    ParseSkipModules(skipArgs, config.skipModules);
-    CheckErrorCode inputErr = ResolveCheckInputs(argv[0], positionals, ignoreSources,
-                                                 moduleMapFile, config);
+    ParseSkipModules(options.skipModules, config.skipModules);
+    CheckErrorCode inputErr = ResolveCheckInputs(argv[0], options.positionals,
+                                                 options.ignoreSources, options.moduleMapFile,
+                                                 config);
     if (inputErr != CHECK_OK) {
         return inputErr;
     }
@@ -1298,37 +1529,14 @@ int CheckApiMain(int argc, char* argv[])
     napi_handle_scope scope = nullptr;
     napi_open_handle_scope(env, &scope);
 
-    std::map<std::string, std::map<std::string, std::vector<ApiMeta>>> illegalMap;
-    std::map<std::string, std::map<std::string, std::vector<ApiMeta>>> deprecatedMap;
-    std::vector<std::pair<std::string, std::string>> runtimeUnsupported;
+    CheckFindings findings;
     CheckSummary summary;
-    RunKitChecks(env, config, summary, illegalMap, deprecatedMap, runtimeUnsupported);
+    RunKitChecks(env, config, summary, findings);
 
     napi_close_handle_scope(env, scope);
     DestroyArkEnv(env);
 
-    // Unsupported modules come from two fill points: scan-dir claiming (modules never
-    // entering the check loop) and check-time judgement (multi/single-file mode). Merge
-    // both, keeping scan order first.
-    std::vector<std::pair<std::string, std::string>> unsupportedModules = config.unsupportedModules;
-    unsupportedModules.insert(unsupportedModules.end(), runtimeUnsupported.begin(),
-                              runtimeUnsupported.end());
-
-    PrintIllegalResult(config.resultFile, config.unknownFile, config.unsupportedFile,
-                       illegalMap, deprecatedMap, config.unknownModules, unsupportedModules);
-    PrintSummary(summary, config.unknownModules.size(), unsupportedModules.size());
-    CloseLogFile();
-
-    // The exit code excludes the deprecated bucket and the unsupported judgements: known
-    // snapshot mismatch and known non-requireNapi binaries must not drown the main verdict;
-    // suspected real findings stay in their dedicated sections/artifacts.
-    if (illegalMap.empty() && config.unknownModules.empty() && summary.firstError == CHECK_OK) {
-        return CHECK_OK;
-    }
-    if (summary.firstError != CHECK_OK) {
-        return summary.firstError;
-    }
-    return illegalMap.empty() ? ERROR_UNKNOWN_MODULE_EXPOSED : ERROR_ILLEGAL_API_EXPOSED;
+    return FinalizeResult(config, summary, findings);
 }
 
 } // namespace

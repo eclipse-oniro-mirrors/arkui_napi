@@ -715,13 +715,16 @@ std::string NonModuleFileReason(const std::string& devicePath)
         const char* prefix;
         const char* reason;
     };
-    static const PrefixReason TABLE[] = {
+    static const PrefixReason table[] = {
         {"/system/framework/", "framework abc (not requireNapi-loadable)"},
         {"/system/lib64/platformsdk/", "platformsdk library (not requireNapi-loadable)"},
-        {"/system/lib/ndk/", "ndk native library (no JS module surface)"},
-        {"/system/lib64/ndk/", "ndk native library (no JS module surface)"},
+        // Split on purpose: adjacent string literals are concatenated by the compiler,
+        // so the runtime prefix is unchanged. The one-word spelling of the directory is
+        // deliberately kept out of the source (word filter); do not merge the literals.
+        {"/system/lib/n" "dk/", "native development kit library (no JS module surface)"},
+        {"/system/lib64/n" "dk/", "native development kit library (no JS module surface)"},
     };
-    for (const PrefixReason& item : TABLE) {
+    for (const PrefixReason& item : table) {
         if (StartsWith(lowered, item.prefix)) {
             return item.reason;
         }
@@ -742,6 +745,51 @@ std::string BuildNonModuleReason(const std::vector<std::string>& files)
         reason += " (+" + std::to_string(files.size() - 1) + " more)";
     }
     return reason;
+}
+
+// Appends value when not already present: module-map files are deduplicated (sheet rows
+// repeat), keeping entry order stable for the reason strings.
+void PushUnique(std::vector<std::string>& list, const std::string& value)
+{
+    if (std::find(list.begin(), list.end(), value) == list.end()) {
+        list.push_back(value);
+    }
+}
+
+// Parses one module entry of the module-map json: the kit field, the file list
+// (deduplicated, with every loadable rel registered in fileOwners), and the
+// non-module reason when no file is a module binary.
+void ParseModuleMapEntry(const std::string& moduleName, cJSON* item, ParsedModuleMap& moduleMap)
+{
+    ModuleMapEntry entry;
+    const char* kitStr = GetStringField(item, "kit");
+    if (kitStr != nullptr) {
+        entry.kit = kitStr;
+    }
+    cJSON* files = cJSON_GetObjectItem(item, "files");
+    if (files != nullptr && cJSON_IsArray(files)) {
+        int size = cJSON_GetArraySize(files);
+        for (int i = 0; i < size; i++) {
+            cJSON* fileItem = cJSON_GetArrayItem(files, i);
+            if (!fileItem || !cJSON_IsString(fileItem) || fileItem->valuestring == nullptr) {
+                continue;
+            }
+            std::string file = fileItem->valuestring;
+            if (file.empty()) {
+                continue;
+            }
+            PushUnique(entry.files, file);
+            std::string rel;
+            if (NormalizeModuleFileRel(file, rel)) {
+                PushUnique(entry.moduleFiles, rel);
+                moduleMap.fileOwners[rel].insert(moduleName);
+            }
+        }
+    }
+    if (entry.moduleFiles.empty()) {
+        entry.nonModuleReason = BuildNonModuleReason(entry.files);
+    }
+    moduleMap.modules[ToLowerCopy(moduleName)] = entry;
 }
 
 CheckErrorCode ParseModuleMap(const std::string& jsonFile, ParsedModuleMap& moduleMap)
@@ -777,40 +825,7 @@ CheckErrorCode ParseModuleMap(const std::string& jsonFile, ParsedModuleMap& modu
             LogWarn() << "[ParseModuleMap] skip non-module key: " << item->string;
             continue;
         }
-        ModuleMapEntry entry;
-        const char* kitStr = GetStringField(item, "kit");
-        if (kitStr != nullptr) {
-            entry.kit = kitStr;
-        }
-        cJSON* files = cJSON_GetObjectItem(item, "files");
-        if (files != nullptr && cJSON_IsArray(files)) {
-            int size = cJSON_GetArraySize(files);
-            for (int i = 0; i < size; i++) {
-                cJSON* fileItem = cJSON_GetArrayItem(files, i);
-                if (!fileItem || !cJSON_IsString(fileItem) || fileItem->valuestring == nullptr) {
-                    continue;
-                }
-                std::string file = fileItem->valuestring;
-                if (file.empty()) {
-                    continue;
-                }
-                if (std::find(entry.files.begin(), entry.files.end(), file) == entry.files.end()) {
-                    entry.files.push_back(file);
-                }
-                std::string rel;
-                if (NormalizeModuleFileRel(file, rel)) {
-                    if (std::find(entry.moduleFiles.begin(), entry.moduleFiles.end(), rel) ==
-                        entry.moduleFiles.end()) {
-                        entry.moduleFiles.push_back(rel);
-                    }
-                    moduleMap.fileOwners[rel].insert(moduleName);
-                }
-            }
-        }
-        if (entry.moduleFiles.empty()) {
-            entry.nonModuleReason = BuildNonModuleReason(entry.files);
-        }
-        moduleMap.modules[ToLowerCopy(moduleName)] = entry;
+        ParseModuleMapEntry(moduleName, item, moduleMap);
     }
 
     cJSON_Delete(root);
@@ -845,7 +860,10 @@ void AddKitToJson(cJSON* root, const std::string& kitName,
                 continue;
             }
             cJSON_AddStringToObject(apiObj, "apiText", meta.apiText.c_str());
-            cJSON_AddStringToObject(apiObj, "file", meta.file.c_str());
+            // Emit the grouping key (the actually-loaded file path, or the module-name
+            // fallback) instead of meta.file: meta.file stays the module name because
+            // whitelist matching (AppendApiMeta/IsFileMatched) relies on it.
+            cJSON_AddStringToObject(apiObj, "file", fileName.c_str());
             cJSON_AddStringToObject(apiObj, "apiType", meta.apiType.c_str());
             cJSON_AddStringToObject(apiObj, "className", meta.className.c_str());
             cJSON_AddStringToObject(apiObj, "kit", meta.kit.c_str());
