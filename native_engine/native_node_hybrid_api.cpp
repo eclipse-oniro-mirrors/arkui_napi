@@ -354,6 +354,15 @@ NAPI_EXTERN napi_status napi_notify_arkts_sta_background_gc(bool gcStarted)
     return napi_ok;
 }
 
+NAPI_EXTERN napi_status napi_register_arkts_sta_idle_observer(NapiArkTsStaIdleObserver observer)
+{
+    if (observer == nullptr) {
+        return napi_invalid_arg;
+    }
+    panda::ecmascript::ArkIdleMonitor::GetInstance()->SetArkTsStaIdleObserver(observer);
+    return napi_ok;
+}
+
 NAPI_EXTERN napi_status napi_vm_handshake(napi_env env,
                                           [[maybe_unused]] void* inputIface,
                                           [[maybe_unused]] void** outputIface)
