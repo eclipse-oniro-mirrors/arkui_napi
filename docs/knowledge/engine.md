@@ -38,6 +38,12 @@ ArkNativeEngine 继承 NativeEngine，桥接 Ark VM 与 NAPI 抽象层。构造�
 - 不要跨 Worker 使用普通引用。原因：需 Sendable 变体。
 - 必须 在回调作用域关闭后检查 pending exception。
 - 不要继续使用 NativeScopeManager。原因：已废弃。
+- scope 必须 LIFO 严格配对：每次成功的 `open_xx_scope`（`open_handle_scope`/`open_escapable_handle_scope`/`open_callback_scope`）必须有且仅有一个对应的 `close_xx_scope`，后开先关。原因：Ark `LocalScope` 栈式管理，乱序关闭会破坏句柄栈。
+- close 必须防下溢、容忍 nullptr：深度为 0 时返回 `napi_handle_scope_mismatch`/`napi_callback_scope_mismatch`，不得对深度计数做负值递减；`close(nullptr)` 不得破坏深度计数（见 `NativeCallbackScopeManager::Close` native_callback_scope_manager.cpp:96-104 的 `scope != nullptr` 守卫）。
+- 不要混用 scope 类型：`open_escapable_handle_scope` 得到的 scope 必须用 `close_escapable_handle_scope` 关闭，`open_handle_scope` 得到的 scope 必须用 `close_handle_scope` 关闭。原因：底层 `HandleScopeWrapper` 与 `EscapableHandleScopeWrapper` 是不同类型，错配 `delete` 会触发未定义行为。
+- 异常或提前返回路径不得漏关 scope：优先用 RAII 封装（析构幂等 Close，如 `NativeCallbackScope::~NativeCallbackScope` native_callback_scope_manager.cpp:36-39），避免异常路径泄漏 scope、失衡句柄栈。
+- close 后的 scope 句柄即失效，禁止重复 close 或继续使用。原因：底层 `LocalScope` 已析构，悬挂指针访问会崩溃。
+- callback scope 关闭必须处理 engine stopping 状态及嵌套场景：`NativeCallbackScope::Close` 在 `env_->IsStopping()` 时仅 `MarkAsFailed` 后直接返回，不执行 `EmitAfter`/pop_async_context 等外层收尾动作（native_callback_scope_manager.cpp:48-75）；嵌套场景（`GetOpenCallbackScopes() > 1`）不触发 task queue 收尾。
 
 ## 历史坑与反模式
 
@@ -51,6 +57,9 @@ ArkNativeEngine 继承 NativeEngine，桥接 Ark VM 与 NAPI 抽象层。构造�
 - [ ] napi_value 是否在作用域内使用完毕？
 - [ ] 成员、容器、缓存或异步结果中的值是否用强 `napi_ref` 持有，并在访问或类型判断前通过 `napi_get_reference_value` 重新取值？
 - [ ] 回调是否在 CallbackScope 内执行？
+- [ ] scope 是否 LIFO 严格配对（后开先关），异常/提前返回路径是否 RAII 兜底？
+- [ ] close 是否防下溢（深度 0 返回 mismatch）且容忍 nullptr（不破坏深度计数）？
+- [ ] callback scope 关闭是否处理了 engine stopping 状态及嵌套场景？
 - [ ] env 是否在正确的线程？
 - [ ] 引用类型选择是否正确（普通/Sendable）？
 

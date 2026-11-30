@@ -89,13 +89,15 @@ last_updated: 2026-11-26
 |---|---|---|
 | `napi_env` / `napi_value` | 是指针 reinterpret；原始 handle 仅在当前作用域有效，跨作用域保存必须使用强 `napi_ref` | `docs/knowledge/engine.md` |
 | HandleScope / CallbackScope / CriticalScope | 三者不可互换：CallbackScope 含异常语义；AsyncWork complete **不在** CallbackScope 内 | `docs/knowledge/engine.md`、`docs/knowledge/napi-differences.md` |
+| `open_xx_scope` / `close_xx_scope` | 必须 LIFO 严格配对、后开先关；close 防下溢且容忍 nullptr；escapable 与普通 scope 类型不可混用；异常路径优先 RAII 兜底 | `docs/knowledge/engine.md`、`docs/knowledge/napi-differences.md` |
 | NativeScopeManager | 已废弃（源码标 `// To be delete`），不要使用 | `docs/knowledge/engine.md` |
 | SafeAsyncWork / TSFN | env 销毁前未释放 TSFN 触发 HILOG_FATAL；TSFN 队列非 lock-free | `docs/knowledge/napi-differences.md` |
 | Sendable 引用 | 跨 Worker 必须用 Sendable 变体；Sendable 无自动清理，Worker 退出须手动删除 | `docs/knowledge/napi-differences.md` |
 | AsyncHook / AsyncId | 全部空 stub / 固定返回 0，不要依赖其行为 | `docs/knowledge/napi-differences.md` |
 | Worker 上限 | 全局 80 / THREAD_WORKER 64 / LIMITED 16 / OLD 8（部分硬编码） | `docs/knowledge/napi-differences.md` |
 | `napi_set/clear_last_error` | 有效 env 的错误返回必须同步写 last_error；直接返回错误码会留下旧内容 | `docs/knowledge/napi-differences.md` |
-| `NAPI_PREAMBLE` | exception > status：pending exception 优先短路，返回 `napi_pending_exception` | `docs/knowledge/napi-differences.md` |
+| `NAPI_PREAMBLE` | exception > status：pending exception 优先短路，返回 `napi_pending_exception`；可能执行 JS 的接口入口必须使用，出口须配 `GET_RETURN_STATUS` | `docs/knowledge/napi-differences.md` |
+| `GET_RETURN_STATUS` | 出口异常拦截：`HasCaught()` 为真时经 `napi_set_last_error` 返回 `napi_pending_exception`，禁止带异常返回 `napi_ok` | `docs/knowledge/napi-differences.md` |
 | `NAPI_VERSION` | NAPI_VERSION=8 固定 | `docs/knowledge/napi-differences.md` |
 | `NativeErrorExtendedInfo` | 用 `int errorCode` 而非 `napi_status`；napi_status 含 Ark 专有 22-24，不要假设最大 21 | `docs/knowledge/napi-differences.md` |
 | `ace_napi.versionscript` | 当前为 `global: *` + local masks，仅在 OHOS 环境、LLVM 编译器、arm64 目标且定义 `build_ext_path` 的共享库分支启用；API 改动必须检查，仅导出或 local-mask 需求变化时才更新 | `docs/knowledge/build-platform.md`、`docs/knowledge/napi-differences.md` |
@@ -134,6 +136,9 @@ last_updated: 2026-11-26
 - 不要跨线程传递 `napi_env`（`CROSS_THREAD_CHECK` 会检查）
 - 不要脱离作用域持有原始 `napi_value`；跨作用域保存必须使用强 `napi_ref`，访问时重新取值
 - 不要用普通 Scope 替代 CallbackScope（CallbackScope 含异常处理语义）
+- 不要混用 scope 类型（`open_escapable_handle_scope` 的 scope 不能用 `close_handle_scope` 关闭，反之亦然）
+- 不要在异常或提前返回路径漏关 scope（优先 RAII 封装，析构幂等 Close）
+- 不要重复 close 或在 close 后继续使用 scope 句柄（close 后句柄即失效）
 - 不要跨 Worker 用普通引用（需 Sendable 变体）
 - 不要继续使用 NativeScopeManager（已废弃）
 - 不要假设 AsyncHook / AsyncId 有真实行为（空 stub / 返回 0）
@@ -143,17 +148,22 @@ last_updated: 2026-11-26
 - 不要为通过测试删除日志、事件、错误码或 DFX 信息
 - 不要在公共头文件中包含平台特定头文件
 - 不要手改由工具生成的产物（如未来引入 codegen），要改 source of truth 后重新生成
+- 不要对可能执行 JS 的接口省略 TryCatch（仅纯数据通路接口可不强制，但仍须 `CHECK_ENV`/`CHECK_ARG` + last_error 维护）
 
 ### 4.3 必须（Must）
 
 - 新增 .cpp 源文件必须加入 `napi.gni` 的 `napi_sources` 列表
 - 新增平台特定代码必须用条件编译（#ifdef）或 `utils/platform/` 分层
 - 新增特性开关必须用 `declare_args()`
+- scope 必须 LIFO 严格配对：每次成功的 `open_xx_scope` 必须有且仅有一个对应的 `close_xx_scope`，后开先关
+- close 必须防下溢：深度为 0 时返回 `napi_handle_scope_mismatch`/`napi_callback_scope_mismatch`；`close(nullptr)` 不得破坏深度计数
+- callback scope 关闭必须处理 engine stopping 状态及嵌套场景，不执行外层收尾动作
 - 异步任务完成后必须 `delete_async_work` 或关闭 TSFN
 - context env 销毁前必须释放所有 TSFN（否则 HILOG_FATAL）
 - Worker 退出前必须手动删除 Sendable 引用（无自动清理）
 - 公共 API 改动后必须检查 `ace_napi.versionscript` 的 `global: *` 与 local masks；只有导出或 local-mask 需求变化时才更新，并保留 arm64 + `build_ext_path` 等启用条件
 - 有效 `env` 的非 `napi_ok` 返回必须同步设置相同的 last_error；成功路径必须清除旧错误
+- 可能执行 JS 的 napi 接口（`napi_call_function`、`napi_new_instance`、`napi_get/set_named_property`、`napi_get/set_property`、`napi_delete_property`、`napi_has_property`、`napi_get_property_names`、`napi_instanceof`、对象到字符串的强转类接口，以及一切注册/回调 JS 的新增 API）必须入口用 `NAPI_PREAMBLE(env)`、出口用 `GET_RETURN_STATUS(env)`；纯数据通路接口仍须 `CHECK_ENV`/`CHECK_ARG` + `napi_clear_last_error`/`napi_set_last_error` 维护，但不强制 TryCatch
 - 新增或拆分 `source_set` 必须检查全部最终消费者、条件开关下的源码唯一性和 DLL/so 导出符号
 
 ### 4.4 改前问人（Ask before）

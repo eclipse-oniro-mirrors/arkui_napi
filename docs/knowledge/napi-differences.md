@@ -60,6 +60,10 @@
 - 必须 在 NAPI 实现中对即将作为数组下标、表索引、枚举分派值、长度或偏移量的数据做独立的类型与范围校验，再访问内存。原因：调用方可能忽略前序转换错误，且有符号 `-1` 转为无符号后会成为极大值。
 - 不要假设 napi_status 最大 21。原因：Ark 专有 22-24。
 - 避免 依赖 AsyncHook 和 AsyncId。原因：空 stub / 返回 0。
+- 可能执行 JS 的 napi 接口必须入口用 `NAPI_PREAMBLE(env)`、出口用 `GET_RETURN_STATUS(env)`。原因：这些接口内部会触发任意 JS 代码执行（函数调用、getter/setter、Proxy trap、toString/valueOf/Symbol.toPrimitive 强制转换、Symbol.hasInstance 等），不带异常拦截时 pending exception 状态下继续执行 native 逻辑易崩溃。`NAPI_PREAMBLE` 先检查 `lastException_.IsEmpty()` 短路返回 `napi_pending_exception` 并将函数体置于 `TryCatch` 内（native_api_internal.h:52-59）；`GET_RETURN_STATUS` 在出口检查 `HasCaught()`，有异常时经 `napi_set_last_error` 返回 `napi_pending_exception`，禁止带异常返回 `napi_ok`（native_api_internal.h:61-64）。
+- 需要异常拦截的典型接口类型：`napi_call_function`、`napi_new_instance`、`napi_get/set_named_property`、`napi_get/set_property`、`napi_delete_property`、`napi_has_property`、`napi_get_property_names`、`napi_instanceof`、对象到字符串的强转类接口，以及一切注册/回调 JS 的新增 API。
+- 不触发 JS 的纯数据通路接口仍须 `CHECK_ENV`/`CHECK_ARG` + `napi_clear_last_error`/`napi_set_last_error` 维护，但不强制 TryCatch。原因：即使不执行 JS，接口状态也必须与 `napi_get_last_error_info` 一致。
+- scope 类接口（`open/close_handle_scope`、`open/close_escapable_handle_scope`、`open/close_callback_scope`）的配对、防下溢、类型不混用等规则见 `docs/knowledge/engine.md` 约束规则段。
 
 ## 历史坑与反模式
 
@@ -88,6 +92,7 @@
 - [ ] 错误返回与 last_error 是否一致、成功路径是否清除旧错误、错误宏的条件极性是否保持？UT 是否同时断言接口状态和扩展错误？
 - [ ] 每个 NAPI 出参是否只在返回 `napi_ok` 后读取，错误路径是否避免使用旧值或哨兵值？
 - [ ] 数组下标、枚举、长度和偏移量是否在最终使用点做了类型与范围兜底校验？
+- [ ] 可能执行 JS 的接口是否入口用了 `NAPI_PREAMBLE`、出口用了 `GET_RETURN_STATUS`？纯数据通路接口是否仍维护了 `CHECK_ENV`/`CHECK_ARG` + last_error？
 - [ ] UT/XTS 是否覆盖 `nullptr`、`undefined`、错误类型和越界值，并断言错误码、出参及无副作用？
 - [ ] 是否避免依赖 AsyncHook/AsyncId？
 
