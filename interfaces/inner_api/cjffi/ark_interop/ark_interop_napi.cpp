@@ -976,6 +976,7 @@ static void CycleFreeObjectReleaser(void* /*env*/, void* nativePointer, void* /*
     } else {
         auto pointer = reinterpret_cast<ARKTSInner_External*>(nativePointer);
         g_cycleFreeCallback->refRelease(pointer->data);
+        delete pointer;
     }
 }
 
