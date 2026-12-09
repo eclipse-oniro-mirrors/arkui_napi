@@ -108,6 +108,7 @@ test/
   `GetTestCaseName()` / `GetNapiTCName(env)`。**不要再手写同构宏。**
 - **错误路径断言**：根文档 §4.3 要求「有效 env 的错误返回同步写 last_error」，因此断言非 `napi_ok` 的用例
   **必须同时断言 `napi_get_last_error_info` 的 `errorCode`**，光断言返回值不完整。
+- **缓冲区比较（越界写陷阱）**：凡 NAPI「地址 + 长度」类接口给出的缓冲区——`napi_encode` 的 `Uint8Array`、`napi_create_arraybuffer`/`napi_create_sendable_arraybuffer` 的 `data`、`napi_get_arraybuffer_info`/`napi_get_typedarray_info`/`napi_get_dataview_info` 的 `data`——比较一律按返回长度用 `std::string_view(ptr, len)` 或 `memcmp`，**不要**为凑 `ASSERT_STREQ` 写 `data[length] = 0`（backing store 无 null 终止符，写 `[length]` 即越界；见 `../docs/knowledge/napi-differences.md`「字符串与定长缓冲区」，反例修复 commit 0722be24 / issue #2265）。配套注意：`napi_create_arraybuffer` 分配失败可能返回 `napi_ok` 但 `data == nullptr`，写入前先判空；`napi_get_typedarray_info` 的 `length` 是字节长度而非元素个数，而 `napi_create_typedarray`/`napi_create_sendable_typedarray` 入参的 `length` 是元素个数，两侧单位不一致，按 `T*` 下标访问前先除 `sizeof(T)`，且视图范围 `byte_offset + length × sizeof(T)` 须在父 arraybuffer 内（napi 层无 dataview 那样的 IsHole 检查，出参仅在 `napi_ok` 后可用）。`napi_get_value_string_*` 这类 caller 提供缓冲区的接口由 API 在缓冲区内补 `\0`，可直接用 `ASSERT_STREQ`，但缓冲区须按 `length + 1` 分配。
 - **命名**：`test_<area>[_<sub>].cpp`，用例编号沿用 `Case001` 风格，便于 `-ss napi` 结果比对。
 
 ## 4. Fuzz 工程约定
@@ -182,6 +183,8 @@ Do not：
 - 新用例不要使用 `test_common.h` 里的裸 `uv_run` / `uv_stop` 事件循环宏（统一用 `UVLoopRunner`，见 §3）
 - 不要把 `test_napi.cpp` 当"入口文件"随意重构拆分——它被 base target 直接引用，拆分会牵动所有 API 用例
 - 不要顺手"清理" §5 列出的残留文件/变量（它们是被删掉的引擎/工具的历史痕迹，删除属于独立决策，需先问）
+- 不要向 NAPI「地址 + 长度」类接口（encode / create_arraybuffer / get_arraybuffer_info / get_typedarray_info / get_dataview_info）给出的 backing store 写 `data[length] = 0` 之类的越界 null 终止符；要按返回长度用 `std::string_view`/`memcmp` 比较
+- 不要在 typedarray 上把 `napi_get_typedarray_info` 的字节长度当元素个数用，也不要在 `napi_create_typedarray` 越界建视图后继续用出参
 
 Ask before：
 
@@ -202,5 +205,6 @@ Ask before：
 | 版本 | 日期 | 修改内容 | 作者 |
 | --- | --- | --- | --- |
 | v1.0 | 2026-11-26 | 同步 NAPI 知识库评审修复，保留当前测试范围、未接线文件清单与验证约束 | AI-assisted |
+| v1.1 | 2026-12-09 | 固化 UT 缓冲区越界写规则（`NapiEncodeTest001` commit 0722be24 / issue #2265）到 §3 与 §8，并扩展至 `create_arraybuffer`/`create_typedarray`/`get_*_info` 等「地址 + 长度」类接口 | AI-assisted |
 
 v1.0 起开始记录变更历史；不重构或补写未经核实的早期历史。
