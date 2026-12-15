@@ -73,12 +73,9 @@ public:
     }
     void RemoveRemoteData(int64_t id)
     {
-        [[maybe_unused]] sptr<FFIData> keepAlive = nullptr;
-        {
-            std::lock_guard<std::recursive_mutex> lock(mtx);
-            keepAlive = remoteDataStore_[id];
-            remoteDataStore_.erase(id);
-        }
+        // Weak-ref map: erase never runs user dtors; promoting here resurrects dying objects and crashes
+        std::lock_guard<std::recursive_mutex> lock(mtx);
+        remoteDataStore_.erase(id);
     }
 
     int64_t NewFFIDataId();
