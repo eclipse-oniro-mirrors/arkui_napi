@@ -57,7 +57,7 @@ last_updated: 2026-11-26
 | --- | --- |
 | GN 构建、`source_set`、DLL/so 符号、预览器黑屏、`napi.gni`、`BUILD.gn`、特性开关、PGO、versionscript、平台适配 | `docs/knowledge/build-platform.md` |
 | ArkNativeEngine、`napi_env`/`napi_value`、handle/HandleScope、NativeReference/Sendable、Ark 引擎实现 `impl/ark/` | `docs/knowledge/engine.md` |
-| 异步/TSFN、引用追踪、错误入参、数组下标/范围、`napi_status`、`last_error`、与 Node.js N-API 差异 | `docs/knowledge/napi-differences.md` |
+| 异步/TSFN、引用追踪、错误入参、数组下标/范围、定长缓冲区越界写（`napi_encode`/`napi_create_arraybuffer`/`napi_create_typedarray`/typedarray·arraybuffer·dataview `data`）、`napi_status`、`last_error`、与 Node.js N-API 差异 | `docs/knowledge/napi-differences.md` |
 | 公共与内部 API 分层、API 变更检查单、ABI 注意点 | `docs/knowledge/api-surface.md` |
 | checkapi、非法 API 暴露检查、`tools/` 宿主工具 | `docs/knowledge/build-platform.md`（checkapi 章节） |
 | 示例模块/suite 的使用、构建与适用边界 | `sample/README.md` |
@@ -88,6 +88,7 @@ last_updated: 2026-11-26
 | 术语 | 风险提示 | 读 |
 |---|---|---|
 | `napi_env` / `napi_value` | 是指针 reinterpret；原始 handle 仅在当前作用域有效，跨作用域保存必须使用强 `napi_ref` | `docs/knowledge/engine.md` |
+| `napi_encode` / `napi_create_arraybuffer` / `napi_create_typedarray` / typedarray·arraybuffer·dataview `data` | 「地址 + 长度」类接口：backing store 长度即有效范围、无 null 终止符，为凑 `ASSERT_STREQ` 写 `data[length]=0` 是越界写；create_arraybuffer 分配失败可能 `napi_ok` + `data==nullptr`；get_typedarray_info 的 length 是字节长度非元素个数，而 create_typedarray 入参是元素个数，两侧单位不一致 | `docs/knowledge/napi-differences.md`（字符串与定长缓冲区）、`test/AGENTS.md` §3 |
 | HandleScope / CallbackScope / CriticalScope | 三者不可互换：CallbackScope 含异常语义；AsyncWork complete **不在** CallbackScope 内 | `docs/knowledge/engine.md`、`docs/knowledge/napi-differences.md` |
 | `open_xx_scope` / `close_xx_scope` | 必须 LIFO 严格配对、后开先关；close 防下溢且容忍 nullptr；escapable 与普通 scope 类型不可混用；异常路径优先 RAII 兜底 | `docs/knowledge/engine.md`、`docs/knowledge/napi-differences.md` |
 | NativeScopeManager | 已废弃（源码标 `// To be delete`），不要使用 | `docs/knowledge/engine.md` |
@@ -295,5 +296,6 @@ env -C //test/testfwk/developer_test/src \
 | 版本 | 日期 | 修改内容 | 作者 |
 | --- | --- | --- | --- |
 | v1.0 | 2026-11-26 | 完成 NAPI 知识库审计与 PR !2903 评审修复，保留上游缩减后的知识范围 | AI-assisted |
+| v1.1 | 2026-12-09 | 路由新增定长缓冲区越界写规则（源自 UT commit 0722be24 / issue #2265），覆盖 encode/create_arraybuffer/create_typedarray/get_*_info 等「地址 + 长度」类接口，详见 napi-differences.md 与 test/AGENTS.md §3/§8 | AI-assisted |
 
 v1.0 起开始记录变更历史；不重构或补写未经核实的早期历史。
