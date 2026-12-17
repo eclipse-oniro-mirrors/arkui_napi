@@ -89,7 +89,7 @@ public:
     {
         auto handle = OHOS::FFI::RemoteData::Create<OHOS::FFI::CJLambdaRemoteData>(reinterpret_cast<int64_t>(callback));
         return [handle](I...args) -> R {
-            R res;
+            R res{};
             constexpr int32_t argc = std::tuple_size_v<std::tuple<I...>>;
             if (argc == 0) {
                 InvokeLambda(handle->GetID(), argc, nullptr, &res);
@@ -108,8 +108,7 @@ public:
 private:
     static inline void InvokeLambda(int64_t lambdaId, int32_t argc, void** argv, void* result)
     {
-        auto invoker = CJFFIFnInvoker::GetInstance()->GetCJFuncs().atCOHOSFFICallbackInvoker;
-        invoker(lambdaId, argc, argv, result);
+        CJFFIFnInvoker::GetInstance()->InvokeLambda(lambdaId, argc, argv, result);
     }
 };
 
