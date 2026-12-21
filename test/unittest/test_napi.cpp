@@ -13,7 +13,9 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <sstream>
 #define private public
@@ -21,6 +23,8 @@
 
 #include <chrono>
 #include <thread>
+
+#include <dirent.h>
 
 #include "ark_native_reference.h"
 #include "gtest/gtest.h"
@@ -19119,3 +19123,213 @@ HWTEST_F(NapiBasicTest, GlobalHandleCountTest009, testing::ext::TestSize.Level1)
     deathTest.AssertSignal(SIGABRT).AssertError("[CheckThread] Fatal: ecma_vm cannot run in multi-thread!");
     ASSERT_TRUE(deathTest.GetResult());
 }
+
+// Lifecycle tests for NativeEngine::CheckUVLoop / CancelCheckUVLoop: the
+// checker thread must start once, wake correctly from either park site
+// (epoll_wait on the loop backend fd, or the postTask handshake semaphore),
+// be joined and be restartable without leaking threads. The methods exist
+// only in non-PREVIEW builds (see native_engine.h), so the section follows
+// the same guard.
+#if !defined(PREVIEW)
+namespace {
+// name set by NativeEngine::UVThreadRunner via pthread_setname_np
+constexpr const char UV_LOOP_CHECKER_THREAD[] = "UVLoop";
+constexpr int64_t UV_POLL_INTERVAL_MS = 5;
+constexpr int64_t UV_POLL_TIMEOUT_MS = 2000;
+
+// Count live threads of this process whose comm matches UVLoop. Matching by
+// name keeps the assertion immune to unrelated GC / io worker churn.
+int64_t CountCheckerThreads()
+{
+    int64_t count = 0;
+    DIR* dir = opendir("/proc/self/task");
+    if (dir == nullptr) {
+        return -1;
+    }
+    const dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        std::string commPath = std::string("/proc/self/task/") + entry->d_name + "/comm";
+        FILE* file = fopen(commPath.c_str(), "r");
+        if (file == nullptr) {
+            continue;
+        }
+        char comm[64] = {0};
+        if (fgets(comm, sizeof(comm), file) != nullptr &&
+            strncmp(comm, UV_LOOP_CHECKER_THREAD, strlen(UV_LOOP_CHECKER_THREAD)) == 0) {
+            ++count;
+        }
+        fclose(file);
+    }
+    closedir(dir);
+    return count;
+}
+
+bool UvWaitFor(const std::function<bool()>& predicate, int64_t timeoutMs = UV_POLL_TIMEOUT_MS)
+{
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(UV_POLL_INTERVAL_MS));
+    }
+    return predicate();
+}
+} // namespace
+
+class UvLoopCheckTest : public NativeEngineTest {
+public:
+    void SetUp() override
+    {
+        ASSERT_NE(engine_, nullptr);
+        CancelAndReset();
+    }
+
+    void TearDown() override
+    {
+        // never hand a running checker or a dangling postTask_ to the next case
+        CancelAndReset();
+    }
+
+private:
+    void CancelAndReset()
+    {
+        engine_->CancelCheckUVLoop();
+        engine_->SetPostTask(nullptr);
+    }
+};
+
+/**
+ * @tc.name: UvLoopCheck001
+ * @tc.desc: stopping a never-started checker is a safe no-op
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck001, testing::ext::TestSize.Level1)
+{
+    engine_->CancelCheckUVLoop();
+    engine_->CancelCheckUVLoop();
+    EXPECT_EQ(CountCheckerThreads(), 0);
+}
+
+/**
+ * @tc.name: UvLoopCheck002
+ * @tc.desc: repeated start keeps a single checker thread, stop wakes it from
+ *           epoll_wait via uv_async_send and joins it
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck002, testing::ext::TestSize.Level1)
+{
+    // no postTask set: PostLoopTask returns early and the checker parks in
+    // epoll_wait on the loop backend fd
+    ASSERT_TRUE(UvWaitFor([] { return CountCheckerThreads() == 0; }));
+    engine_->CheckUVLoop();
+    ASSERT_TRUE(UvWaitFor([] { return CountCheckerThreads() == 1; }));
+
+    // second start must be ignored by the single-start guard
+    engine_->CheckUVLoop();
+    EXPECT_EQ(CountCheckerThreads(), 1);
+
+    engine_->CancelCheckUVLoop();
+    // cancel joins synchronously: after it returns the thread is reaped
+    EXPECT_EQ(CountCheckerThreads(), 0);
+}
+
+/**
+ * @tc.name: UvLoopCheck003
+ * @tc.desc: the checker invokes postTask exactly once and then blocks on the
+ *           handshake semaphore until cancel releases it
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck003, testing::ext::TestSize.Level1)
+{
+    std::atomic<int64_t> taskCalls { 0 };
+    engine_->SetPostTask([&taskCalls](bool) {
+        taskCalls.fetch_add(1);
+    });
+
+    engine_->CheckUVLoop();
+    ASSERT_TRUE(UvWaitFor([&taskCalls] { return taskCalls.load() >= 1; }));
+    // the checker is now blocked in uv_sem_wait: exactly one postTask call
+    EXPECT_EQ(taskCalls.load(), 1);
+    EXPECT_EQ(CountCheckerThreads(), 1);
+
+    engine_->CancelCheckUVLoop();
+    // cancel released the semaphore and joined: no further postTask ran
+    EXPECT_EQ(taskCalls.load(), 1);
+    EXPECT_EQ(CountCheckerThreads(), 0);
+}
+
+/**
+ * @tc.name: UvLoopCheck004
+ * @tc.desc: cancel racing the checker startup must still wake and join it
+ *           without hanging (the startup wakeup post must not be lost)
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck004, testing::ext::TestSize.Level1)
+{
+    for (int32_t round = 0; round < 5; ++round) { // 5: stress the start/cancel race window
+        std::atomic<int64_t> taskCalls { 0 };
+        engine_->SetPostTask([&taskCalls](bool) {
+            taskCalls.fetch_add(1);
+        });
+        // cancel immediately after start: it may hit the runner in any state
+        // (not yet running, parked in epoll, or blocked on the handshake sem);
+        // a hang here fails the case via the test timeout
+        engine_->CheckUVLoop();
+        engine_->CancelCheckUVLoop();
+        ASSERT_EQ(CountCheckerThreads(), 0);
+    }
+}
+
+/**
+ * @tc.name: UvLoopCheck005
+ * @tc.desc: alternating start/stop cycles never leak checker threads
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck005, testing::ext::TestSize.Level1)
+{
+    for (int32_t round = 0; round < 5; ++round) { // 5: restart cycles
+        // alternate between the semaphore park (postTask set) and the epoll
+        // park (no postTask) cancel wake paths
+        if (round % 2 == 0) {
+            engine_->SetPostTask([](bool) {});
+        } else {
+            engine_->SetPostTask(nullptr);
+        }
+        engine_->CheckUVLoop();
+        ASSERT_TRUE(UvWaitFor([] { return CountCheckerThreads() == 1; }));
+        engine_->CancelCheckUVLoop();
+        ASSERT_EQ(CountCheckerThreads(), 0);
+    }
+}
+
+/**
+ * @tc.name: UvLoopCheck006
+ * @tc.desc: full teardown while the checker is live reaps it at the latest
+ *           safe point (just before the uv loop is closed) without hanging
+ *           or leaving the loop unclosable
+ * @tc.type: FUNC
+ */
+HWTEST_F(UvLoopCheckTest, UvLoopCheck006, testing::ext::TestSize.Level1)
+{
+    // a dedicated env inside a child: Deinit must reap the checker while
+    // uvSem_/uvAsync_ are still alive and still make uv_loop_close succeed
+    BasicDeathTest deathTest([] {
+        NativeEngineProxy env;
+        NativeEngine* engine = *env;
+        ASSERT_NE(engine, nullptr);
+        engine->CheckUVLoop();
+        // if the checker never started the run below would be vacuous and
+        // could not validate the late reap, so fail loudly instead
+        if (!UvWaitFor([] { return CountCheckerThreads() == 1; })) { // 1: single checker
+            abort();
+        }
+        // scope end: the proxy destructor runs Deinit over a live checker
+    });
+    deathTest.AssertExit(0);
+    ASSERT_TRUE(deathTest.GetResult());
+}
+#endif // !defined(PREVIEW)

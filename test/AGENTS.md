@@ -159,6 +159,7 @@ test/
 | 公共 API 行为面（类型/属性/对象/函数/字符串…） | `test_napi.cpp`（base）、`test_napi_context.cpp` |
 | 错误码、pending exception、last_error | `test_napi_errorcode.cpp`、`test_napi_pendingexception.cpp`（errorcode） |
 | 异步 / TSFN / 事件循环 | `test_napi_threadsafe.cpp`、`test_napi_sendevent.cpp` |
+| CheckUVLoop / CancelCheckUVLoop 检查线程生命周期 | `test_napi.cpp`（base target；`UvLoopCheckTest` 用例段，随 `#if !defined(PREVIEW)` 守卫） |
 | 引用生命周期 / Sendable | `test_sendable_napi.cpp`、`test_napi_global_ref_track.cpp` |
 | 作用域（CriticalScope） | `test_napi_critical.cpp` |
 | AsyncHook 列表行为（空 stub 事实） | `test_ark_hook_list.cpp` |
