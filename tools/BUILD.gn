@@ -52,6 +52,7 @@ ohos_executable("checkapi") {
 
   subsystem_name = "arkui"
   part_name = "napi"
+  install_enable = false
 }
 
 # Sample end-to-end tests (build on demand):

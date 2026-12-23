@@ -298,9 +298,9 @@ if (is_arkui_x) {
 
 # Host-side illegal-API checker entry point. Defined at top level (not inside the
 # is_arkui_x branch) so the label always exists for external references; the tool itself
-# is only built for non-ArkUI-X configurations, so the group is empty there.
+# is only built for non-ArkUI-X, non-mingw configurations, so the group is empty there.
 group("checkapi_tools") {
-  if (!is_arkui_x) {
+  if (!is_arkui_x && !is_mingw) {
     deps = [ "tools:checkapi" ]
   }
 }
@@ -461,6 +461,8 @@ if (!ark_standalone_build) {
     deps = [
       ":ace_napi",
     ]
+
+    deps += [ ":checkapi_tools" ]
 
     if (!(defined(is_host_product) && is_host_product)) {
       deps += [
