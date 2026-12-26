@@ -181,9 +181,8 @@ static napi_value JSIsValidDate(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
-        napi_value jsFalse = nullptr;
-        NAPI_CALL(env, napi_get_boolean(env, false, &jsFalse));
-        return jsFalse;
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
+        return nullptr;
     }
     bool result = DateUtils::IsValidDate(year, month, day);
     napi_value jsResult = nullptr;
@@ -207,6 +206,7 @@ static napi_value JSGetDayOfYear(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
         return nullptr;
     }
     int result = DateUtils::GetDayOfYear(year, month, day);
@@ -228,6 +228,7 @@ static napi_value JSGetWeekday(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
         return nullptr;
     }
     int weekday = DateUtils::GetWeekday(year, month, day);
@@ -249,6 +250,7 @@ static napi_value JSGetWeekdayName(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
         return nullptr;
     }
     int weekday = DateUtils::GetWeekday(year, month, day);
@@ -465,9 +467,8 @@ static napi_value JSIsWeekend(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
-        napi_value jsFalse = nullptr;
-        NAPI_CALL(env, napi_get_boolean(env, false, &jsFalse));
-        return jsFalse;
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
+        return nullptr;
     }
     bool result = DateUtils::IsWeekend(year, month, day);
     napi_value jsResult = nullptr;
@@ -488,6 +489,7 @@ static napi_value JSGetWeekNumber(napi_env env, napi_callback_info info)
     int month;
     int day;
     if (!ExtractDateFromArgs(env, argv, year, month, day)) {
+        napi_throw_type_error(env, nullptr, "arguments must be numbers");
         return nullptr;
     }
     int result = DateUtils::GetWeekNumber(year, month, day);
