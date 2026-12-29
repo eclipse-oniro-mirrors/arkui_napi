@@ -80,6 +80,17 @@ std::string GetNamespaceOfModule(const std::string& moduleName)
     return moduleName.substr(pos + 1);
 }
 
+// d.ts and runtime scopes are both leaf-normalized (see ParseApiMetaItem), so namespace
+// prefixes can differ on either side; compare leaf segments to avoid false illegal reports.
+std::string GetLastDotSegment(const std::string& scope)
+{
+    auto pos = scope.find_last_of('.');
+    if (pos == std::string::npos || pos + 1 >= scope.size()) {
+        return scope;
+    }
+    return scope.substr(pos + 1);
+}
+
 // Reads properties[index] as a string; outName keeps the napi value, outKey its UTF-8 text.
 bool GetStringElement(napi_env env, napi_value properties, uint32_t index,
                       napi_value& outName, std::string& outKey)
@@ -847,6 +858,42 @@ std::ostream& operator<<(std::ostream& os, const ApiMeta& v)
     return os;
 }
 
+// Outcome of the scope (className) comparison used by Match(). Kept as a separate helper so
+// the nesting depth of Match() stays within the coding-rule limit (G.FUD.05: max 4).
+enum class ScopeMatch {
+    NO_MATCH,        // scope rules reject the pair outright
+    INHERIT,         // cross-file inheritance path; caller resolves via IsInherit
+    SKIP_FILE_CHECK, // scope accepted; declaration-file scoping does not apply (expected)
+    FILE_CHECK,      // scope accepted; declaration-file scoping still applies
+};
+
+// className is the declaration scope and is compared case-insensitively (d.ts vs runtime
+// case drift). Top-level exports (empty className) match module-namespace members or type
+// declarations; class members may match declarations inherited from parents (cross-file).
+ScopeMatch MatchScope(const ApiMeta &exposed, const ApiMeta &legal)
+{
+    if (EqualsIgnoreCase(legal.className, exposed.className)) {
+        // Exact scope: file/namespace drift must not turn a legitimate API into a false
+        // "illegal exposure" report once the scope name matches (non-empty).
+        return exposed.className.empty() ? ScopeMatch::FILE_CHECK : ScopeMatch::SKIP_FILE_CHECK;
+    }
+    if (!exposed.className.empty() && !legal.className.empty() &&
+        EqualsIgnoreCase(GetLastDotSegment(exposed.className), GetLastDotSegment(legal.className))) {
+        // Leaf-equal scope: namespace prefix drift (either side), file check skipped below.
+        return ScopeMatch::SKIP_FILE_CHECK;
+    }
+    if (exposed.className.empty()) {
+        bool inModuleNamespace =
+            !legal.className.empty() && EqualsIgnoreCase(legal.className, GetNamespaceOfModule(exposed.file));
+        if (inModuleNamespace) {
+            return ScopeMatch::FILE_CHECK;
+        }
+        // Type-decl scope is often absent at runtime; requiring the file misreports it.
+        return IsTypeDeclApiType(legal.apiType) ? ScopeMatch::SKIP_FILE_CHECK : ScopeMatch::NO_MATCH;
+    }
+    return ScopeMatch::INHERIT;
+}
+
 bool Match(const ApiMeta &exposed, const ApiMeta &legal, const std::map<std::string, std::string> &inheritMap,
            const std::set<std::string> *fileAliases)
 {
@@ -861,25 +908,21 @@ bool Match(const ApiMeta &exposed, const ApiMeta &legal, const std::map<std::str
     if (!IsAllowedTypeCombination(exposed.apiType, legal.apiType)) {
         return false;
     }
-    // className is the declaration scope and is compared case-insensitively (d.ts vs runtime
-    // case drift). Top-level exports (empty className) match module-namespace members or type
-    // declarations; class members may match declarations inherited from parents (cross-file).
-    if (!EqualsIgnoreCase(legal.className, exposed.className)) {
-        if (exposed.className.empty()) {
-            bool inModuleNamespace = !legal.className.empty() &&
-                EqualsIgnoreCase(legal.className, GetNamespaceOfModule(exposed.file));
-            if (!inModuleNamespace && !IsTypeDeclApiType(legal.apiType)) {
-                return false;
-            }
-        } else {
-            // Cross-file inheritance path: the parent may live in another declaration file,
-            // so the file check does not apply here.
-            return IsInherit(exposed, legal, inheritMap) && MatchApiText(exposed, legal);
-        }
+    ScopeMatch scope = MatchScope(exposed, legal);
+    if (scope == ScopeMatch::NO_MATCH) {
+        return false;
+    }
+    if (scope == ScopeMatch::INHERIT) {
+        // Cross-file inheritance path: the parent may live in another declaration file,
+        // so the file check does not apply here.
+        return IsInherit(exposed, legal, inheritMap) && MatchApiText(exposed, legal);
     }
     // File scoping: the declaration file must be the checked module, OR - when one binary
     // backs several d.ts modules (many-to-one, e.g. module/util/libstruct.z.so serving the
     // @ohos.util.* collections) - one of the sibling modules sharing that binary.
+    if (scope == ScopeMatch::SKIP_FILE_CHECK) {
+        return MatchApiText(exposed, legal);
+    }
     if (!IsFileMatched(exposed, legal)) {
         if (fileAliases == nullptr) {
             return false;
