@@ -744,7 +744,7 @@ private:
     static void UVThreadRunner(void* nativeEngine);
     void PostLoopTask();
 
-    bool checkUVLoop_ = false;
+    std::atomic<bool> checkUVLoop_ = false;
     uv_thread_t uvThread_;
 #endif
     mutable std::shared_mutex eventMutex_;

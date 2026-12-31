@@ -159,8 +159,6 @@ void NativeEngine::Deinit()
     HILOG_INFO("NativeEngine");
     if (loop_ != nullptr) {
         NativeEvent::DestoryDefaultFunction(true, defaultFunc_, eventMutex_);
-        uv_sem_destroy(&uvSem_);
-        uv_close((uv_handle_t*)&uvAsync_, nullptr);
     }
 
     RunCleanup();
@@ -170,9 +168,17 @@ void NativeEngine::Deinit()
 
     SetDead();
     SetStopping(true);
+#if !defined(PREVIEW)
+    // latest safe reap point: everything above may still need a running uv
+    // loop, and uvSem_ / uvAsync_ (the cancel wake-up path) are destroyed
+    // right below
+    CancelCheckUVLoop();
+#endif
     if (loop_ == nullptr) {
         return;
     }
+    uv_sem_destroy(&uvSem_);
+    uv_close((uv_handle_t*)&uvAsync_, nullptr);
     if (uv_loop_close(loop_) != EOK) {
         HILOG_WARN("faild to close uv_loop, rerun it.");
         // execute works posted from finalize_cb
@@ -245,6 +251,13 @@ bool NativeEngine::ReinitUVLoop()
         NativeEvent::DestoryDefaultFunction(true, defaultFunc_, eventMutex_);
     }
 
+#if !defined(PREVIEW)
+    // reap the checker before the close phase below starts walking the
+    // handles: uvAsync_ is still live here, so the cancel can wake the
+    // runner through the regular send path and the join is deterministic
+    // before any loop resource dies
+    CancelCheckUVLoop();
+#endif
     if (loop_ != nullptr) {
         auto const ensureClosing = [](uv_handle_t *handle, void *arg) {
             if (!uv_is_closing(handle)) {
@@ -500,8 +513,16 @@ void NativeEngine::EncodeToChinese(napi_value value, std::string& buffer, const 
 #if !defined(PREVIEW)
 void NativeEngine::CheckUVLoop()
 {
-    checkUVLoop_ = true;
-    uv_thread_create(&uvThread_, NativeEngine::UVThreadRunner, this);
+    // exchange returns the previous value: if the checker was already running,
+    // leave it alone; otherwise we won the start race and create the thread
+    if (checkUVLoop_.exchange(true)) {
+        return;
+    }
+    int err = uv_thread_create(&uvThread_, NativeEngine::UVThreadRunner, this);
+    if (err != 0) {
+        HILOG_ERROR("failed to create uv loop check thread, error: %{public}d", err);
+        checkUVLoop_ = false;
+    }
 }
 
 void NativeEngine::UVThreadRunner(void* nativeEngine)
@@ -513,16 +534,25 @@ void NativeEngine::UVThreadRunner(void* nativeEngine)
     pthread_setname_np(pthread_self(), name.c_str());
 #endif
     auto engine = static_cast<NativeEngine*>(nativeEngine);
+    if (engine->loop_ == nullptr) {
+        // flag stays true on purpose: only CancelCheckUVLoop owns it, so the
+        // owner still joins and reaps this already-exited runner
+        HILOG_ERROR("uv loop is nullptr, skip uv loop checking");
+        return;
+    }
+    // no semaphore drain at entry: a Cancel racing thread startup posts for
+    // THIS session and the runner must still consume it; leftovers are swept
+    // by CancelCheckUVLoop after the join instead
     engine->PostLoopTask();
-    while (engine->checkUVLoop_) {
+    while (engine->checkUVLoop_.load()) {
         int32_t fd = uv_backend_fd(engine->loop_);
         int32_t timeout = uv_backend_timeout(engine->loop_);
         int32_t result = -1;
 #ifdef IOS_PLATFORM
         struct kevent events[1];
         struct timespec spec;
-        static const int32_t mSec = 1000;
-        static const int32_t uSec = 1000000;
+        static const int32_t mSec = 1000; // 1000: convert timeout to sec
+        static const int32_t uSec = 1000000; // 1000000: convert timeout to nsec
         if (timeout != -1) {
             spec.tv_sec = timeout / mSec;
             spec.tv_nsec = (timeout % mSec) * uSec;
@@ -534,16 +564,21 @@ void NativeEngine::UVThreadRunner(void* nativeEngine)
         result = epoll_wait(fd, &ev, 1, timeout);
 #endif
 
-        if (!engine->checkUVLoop_) {
+        if (!engine->checkUVLoop_.load()) {
             HILOG_INFO("break thread after epoll wait");
             break;
         }
         if (result >= 0) {
             engine->PostLoopTask();
+        } else if (errno == EINTR) {
+            continue;
         } else {
             HILOG_ERROR("epoll wait fail: result: %{public}d, errno: %{public}d", result, errno);
+            // persistent error (e.g. EBADF after loop teardown): spinning on
+            // a dead fd would burn CPU, so stop checking
+            break;
         }
-        if (!engine->checkUVLoop_) {
+        if (!engine->checkUVLoop_.load()) {
             HILOG_INFO("break thread after post loop task");
             break;
         }
@@ -552,14 +587,39 @@ void NativeEngine::UVThreadRunner(void* nativeEngine)
 
 void NativeEngine::CancelCheckUVLoop()
 {
-    checkUVLoop_ = false;
-    uv_async_send(&uvAsync_);
-    uv_sem_post(&uvSem_);
+    if (!checkUVLoop_.exchange(false)) {
+        return;
+    }
+    // when the loop was never initialized the runner exits at its entry
+    // guard; sending to uvAsync_/uvSem_ that were only memset would make
+    // libuv dereference a NULL loop, so just join the already-exiting thread
+    if (loop_ != nullptr) {
+        // Deinit and ReinitUVLoop cancel before any loop handle is closed,
+        // so uvAsync_ is guaranteed live here: the send releases a runner
+        // parked in epoll_wait and the post releases one parked in the
+        // postTask handshake, making the join below terminate promptly
+        uv_async_send(&uvAsync_);
+        uv_sem_post(&uvSem_);
+    }
     uv_thread_join(&uvThread_);
+    // the runner may have exited via its epoll wake path without consuming
+    // the sem_post above; sweep it while no waiter exists, so the residue
+    // cannot hand the next session's first PostLoopTask a fake ack (the
+    // sem only exists when the loop was initialized)
+    if (loop_ != nullptr) {
+        int residue = uv_sem_trywait(&uvSem_);
+        while (residue == 0) { // 0: still handshake counts to drain
+            residue = uv_sem_trywait(&uvSem_);
+        }
+    }
 }
 
 void NativeEngine::PostLoopTask()
 {
+    if (postTask_ == nullptr) {
+        HILOG_ERROR("postTask_ is nullptr");
+        return;
+    }
     postTask_(true);
     uv_sem_wait(&uvSem_);
 }
